@@ -453,6 +453,31 @@ const runBoohooCrawl = async ({
 } = {}) => {
   const results = [];
 
+  const enqueueListingDetails = async ({ page, request, enqueueLinks }) => {
+    const gender = request.userData?.gender || null;
+    const category = request.userData?.category || null;
+    const baseUrl = request.userData?.baseUrl || request.url;
+
+    const tileCount = await page
+      .locator(LIST_TILES_SEL)
+      .count()
+      .catch(() => 0);
+    const pdpLinks = await collectPdpLinks(page);
+
+    if (debug) {
+      console.log("📄 LIST_PAGE", request.url);
+      console.log("📄 LIST_PAGE tileCount", tileCount, "links", pdpLinks.length);
+    }
+
+    if (!pdpLinks.length) return;
+
+    await enqueueLinks({
+      urls: pdpLinks,
+      label: "DETAIL",
+      userData: { gender, category, baseUrl },
+    });
+  };
+
   const crawler = new PlaywrightCrawler({
     maxConcurrency: 1,
     requestHandlerTimeoutSecs: 120,
@@ -472,64 +497,35 @@ const runBoohooCrawl = async ({
         await page.goto(request.url, { waitUntil: "domcontentloaded" });
         await tryAcceptCookies(page);
 
+        // The seed already holds this URL's queue key, so re-enqueuing it as
+        // LIST_PAGE is dropped as a duplicate. Parse it here and enqueue only
+        // the other pages, keeping the total within maxListPages.
         const pageUrls = await extractPaginationHrefs(page);
+        const extraListUrls = pageUrls
+          .filter((u) => u !== request.url)
+          .slice(0, Math.max(0, maxListPages - 1));
 
-        const targetListUrls = pageUrls.length
-          ? [request.url, ...pageUrls].slice(0, maxListPages)
-          : [request.url];
+        await enqueueListingDetails({ page, request, enqueueLinks });
 
-        if (pageUrls.length) {
+        if (extraListUrls.length) {
           if (debug)
-            console.log("📄 LIST enqueued href-pages:", targetListUrls.length);
+            console.log("📄 LIST enqueued href-pages:", extraListUrls.length);
 
           await enqueueLinks({
-            urls: Array.from(new Set(targetListUrls)),
+            urls: extraListUrls,
             label: "LIST_PAGE",
             userData: { gender, category, baseUrl },
           });
-          return;
         }
-
-        await enqueueLinks({
-          urls: [request.url],
-          label: "LIST_PAGE",
-          userData: { gender, category, baseUrl },
-        });
 
         return;
       }
 
       if (label === "LIST_PAGE") {
-        const gender = request.userData?.gender || null;
-        const category = request.userData?.category || null;
-        const baseUrl = request.userData?.baseUrl || request.url;
-
         await page.goto(request.url, { waitUntil: "domcontentloaded" });
         await tryAcceptCookies(page);
 
-        const tileCount = await page
-          .locator(LIST_TILES_SEL)
-          .count()
-          .catch(() => 0);
-        const pdpLinks = await collectPdpLinks(page);
-
-        if (debug) {
-          console.log("📄 LIST_PAGE", request.url);
-          console.log(
-            "📄 LIST_PAGE tileCount",
-            tileCount,
-            "links",
-            pdpLinks.length,
-          );
-        }
-
-        if (!pdpLinks.length) return;
-
-        await enqueueLinks({
-          urls: pdpLinks,
-          label: "DETAIL",
-          userData: { gender, category, baseUrl },
-        });
+        await enqueueListingDetails({ page, request, enqueueLinks });
 
         return;
       }
