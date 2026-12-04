@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node server/server.js",
     "server": "nodemon server/server.js",
+    "test": "node --test \"test/**/*.test.js\"",
     "price-alert": "node boohooAlert.js",
     "scrapers": "node server/crawlers/storeCrawlers.js",
     "scrapers:all": "node server/crawlers/storeCrawlers.js",

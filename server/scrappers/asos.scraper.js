@@ -781,19 +781,73 @@ const extractSizesFromJson = (json) => {
   return { sizesRaw: sizes, sizes };
 };
 
-const runAsosCrawl = async ({
+// Explicit access-denied statuses. On these the store stops: no retry, no workaround.
+const ACCESS_DENIED_STATUSES = new Set([401, 403, 429]);
+
+const accessDeniedStatusFromError = (error) => {
+  const m = String(error?.message || "").match(
+    /Request blocked - received (\d{3}) status code/i,
+  );
+  return m && ACCESS_DENIED_STATUSES.has(Number(m[1])) ? Number(m[1]) : null;
+};
+
+const runAsosCrawlWithOutcome = async ({
   startUrls = [],
   maxListPages = 1,
   timeoutMinutes = Number(process.env.CRAWLER_TIMEOUT_MINUTES || 15),
   debug = false,
 } = {}) => {
   const results = [];
+  let accessDenied = null;
+  let timedOut = false;
+
+  const stopOnAccessDenied = (url, status) => {
+    if (accessDenied) return;
+    accessDenied = { url, status };
+    console.error(
+      `⛔ ASOS access denied (HTTP ${status}) at ${url}. Stopping ASOS crawl without retrying.`,
+    );
+    crawler.stop(`ASOS access denied (HTTP ${status})`);
+  };
 
   const crawler = new PlaywrightCrawler({
     maxConcurrency: 1,
     requestHandlerTimeoutSecs: 90,
 
+    preNavigationHooks: [
+      async ({ page, request }) => {
+        page.on("response", (res) => {
+          try {
+            if (
+              res.frame() === page.mainFrame() &&
+              res.request().resourceType() === "document" &&
+              ACCESS_DENIED_STATUSES.has(res.status())
+            ) {
+              stopOnAccessDenied(request.url, res.status());
+            }
+          } catch {
+            // ignore
+          }
+        });
+      },
+    ],
+
+    async errorHandler({ request }, error) {
+      const status = accessDeniedStatusFromError(error);
+      if (status == null) return;
+      request.noRetry = true;
+      stopOnAccessDenied(request.url, status);
+    },
+
+    async failedRequestHandler({ request }, error) {
+      const status = accessDeniedStatusFromError(error);
+      if (status != null) stopOnAccessDenied(request.url, status);
+    },
+
     async requestHandler({ page, request, enqueueLinks }) {
+      // A denied document is never parsed as a listing or product.
+      if (accessDenied) return;
+
       const label = (request.label || "LIST").toUpperCase();
 
       if (label === "LIST") {
@@ -1087,6 +1141,7 @@ const runAsosCrawl = async ({
 
   const timeoutMs = Math.max(1, timeoutMinutes) * 60 * 1000;
   const storeTimeout = setTimeout(() => {
+    timedOut = true;
     console.error(`⏳ Store timeout hit (${timeoutMinutes}m). Stopping this crawler and continuing.`);
     crawler.stop(`Store timeout hit after ${timeoutMinutes} minutes`);
   }, timeoutMs);
@@ -1100,8 +1155,21 @@ const runAsosCrawl = async ({
 
   const map = new Map();
   for (const p of results) map.set(p.canonicalKey, p);
+  const products = Array.from(map.values());
 
-  return Array.from(map.values());
+  // Only explicit signals are reported; a loaded page is not evidence of success.
+  const outcome = {
+    store: "asos",
+    status: accessDenied ? "blocked" : timedOut ? "timed_out" : "completed",
+    productCount: products.length,
+    accessDenied,
+  };
+  console.log("📋 ASOS OUTCOME:", outcome);
+
+  return { products, outcome };
 };
 
-module.exports = { runAsosCrawl };
+const runAsosCrawl = async (options) =>
+  (await runAsosCrawlWithOutcome(options)).products;
+
+module.exports = { runAsosCrawl, runAsosCrawlWithOutcome };
